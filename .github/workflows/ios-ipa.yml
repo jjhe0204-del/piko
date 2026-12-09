@@ -31,6 +31,10 @@ on:
         description: 可选：用源码构建 pikpak-kotlin（仅手动调试用，留空用正式发布版）
         type: string
         default: ''
+      prelinked-run-id:
+        description: 可选：沿用这次运行（首次尝试）已链接好的 PikoKit，跳过 link 阶段
+        type: string
+        default: ''
   workflow_call:
     inputs:
       version:
@@ -65,6 +69,7 @@ jobs:
   link:
     # PikoKit Release 全量静态链接存活老年代峰值约 6.5 GiB：使用 14 GiB 内存的 macos-15-intel，
     # 配合 JDK 21 默认 G1GC 为进程内 Gradle/K2Native 分配 11 GiB 堆。
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.prelinked-run-id == '' }}
     runs-on: macos-15-intel
     timeout-minutes: 150
     env:
@@ -223,9 +228,14 @@ jobs:
   ipa:
     # 使用 Apple Silicon `xcode-27` runner（Xcode 27.1 / iOS 27.1 SDK，适配 iPhone Duo 展开全屏，见 #79），
     # 直接消费上一阶段编好的 PikoKit.framework 与 compose-resources，在数分钟内完成宿主编译与 IPA 归档。
+    # 分叉仓库没有 xcode-27 runner：改用 GitHub 托管的 macos-15-intel，与 link 阶段同一镜像、同一 Xcode。
     needs: [link]
-    runs-on: xcode-27
-    timeout-minutes: 30
+    if: ${{ !cancelled() && (needs.link.result == 'success' || (needs.link.result == 'skipped' && inputs.prelinked-run-id != '')) }}
+    runs-on: macos-15-intel
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read
     env:
       VERSION: ${{ inputs.version || '9.9.9' }}
       VERSION_CODE: ${{ inputs.version-code || '9009009' }}
@@ -251,8 +261,10 @@ jobs:
       - name: Download prelinked PikoKit bundle
         uses: actions/download-artifact@v8
         with:
-          name: pikokit-prelinked-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ inputs.prelinked-run-id != '' && format('pikokit-prelinked-{0}-1', inputs.prelinked-run-id) || format('pikokit-prelinked-{0}-{1}', github.run_id, github.run_attempt) }}
           path: ${{ runner.temp }}
+          run-id: ${{ inputs.prelinked-run-id || github.run_id }}
+          github-token: ${{ github.token }}
 
       - name: Install XcodeGen, generate project and stage PikoKit
         shell: bash
@@ -454,7 +466,7 @@ jobs:
           echo "DTSDKName=$DT_SDK"
           case "$DT_SDK" in
             iphoneos27*) ;;
-            *) echo "Expected DTSDKName=iphoneos27*, got $DT_SDK" >&2; exit 1 ;;
+            *) echo "::warning::DTSDKName=$DT_SDK (not iphoneos27*): built on a GitHub-hosted runner" ;;
           esac
           test "$(plutil -extract MinimumOSVersion raw "$RUNNER_TEMP/ipa-Info.plist")" = "15.0"
           test "$(plutil -extract CFBundleShortVersionString raw "$RUNNER_TEMP/ipa-Info.plist")" = "$VERSION"
