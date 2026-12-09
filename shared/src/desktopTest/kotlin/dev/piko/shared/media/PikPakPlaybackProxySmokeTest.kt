@@ -142,6 +142,56 @@ class PikPakPlaybackProxySmokeTest {
     }
 
     @Test
+    fun clipPrefersOriginalIgnoresCachedTranscodeSlice() = runBlocking {
+        // 改版前放过的转码切片还在缓存里：选中改放原画的文件不能再用它
+        val origin = FakePikPakCloud.payload(4 * 1024 * 1024)
+        val transcode = FakePikPakCloud.payload(188 * 20_000)
+        val cache = object : ClipCache {
+            val lookups = java.util.concurrent.atomic.AtomicInteger()
+            override val blocks = object : io.github.nihildigit.pikpak.BlockStore {
+                override suspend fun read(file: String, offset: Long, length: Int): ByteArray? = null
+                override suspend fun write(file: String, offset: Long, bytes: ByteArray) = Unit
+            }
+            override suspend fun record(key: String): ClipRecord {
+                lookups.incrementAndGet()
+                return ClipRecord(
+                    fileId = "f1",
+                    gcid = "GCIDFAKE0001",
+                    name = "movie.mp4",
+                    parentId = "",
+                    originalBytes = origin.size.toLong(),
+                    mediaId = "m720",
+                    streamBytes = transcode.size.toLong(),
+                    sliceOffset = 188L * 4_000,
+                    sliceLength = 188L * 6_000,
+                    sliceStartMs = 120_000L,
+                )
+            }
+            override suspend fun remember(key: String, record: ClipRecord) = Unit
+        }
+        val cloud = FakePikPakCloud(origin = origin, transcode = transcode, transcodeName = "720P", fileName = "movie.mp4")
+
+        PikoMediaRepository(cloud.provider, clipCache = cache)
+            .prepareClip("f1", startMs = 120_000L, videoDurationMs = 600_000L, role = io.github.nihildigit.pikpak.StreamRole.FOREGROUND)
+            .getOrThrow()
+            .use { clip ->
+                assertTrue(clip.fromDisk)
+                assertTrue(clip.sliced)
+            }
+
+        PikoMediaRepository(cloud.provider, clipCache = cache, clipPrefersOriginal = { it.endsWith(".mp4") })
+            .prepareClip("f1", startMs = 120_000L, videoDurationMs = 600_000L, role = io.github.nihildigit.pikpak.StreamRole.FOREGROUND)
+            .getOrThrow()
+            .use { clip ->
+                assertEquals(false, clip.fromDisk)
+                assertEquals(false, clip.sliced)
+                val head = withTimeout(30_000) { request(assertNotNull(clip.url), range = "bytes=0-65535") }
+                assertContentEquals(origin.copyOfRange(0, 65_536), head.body)
+            }
+        assertEquals(2, cache.lookups.get())
+    }
+
+    @Test
     fun parameterlessTsStreamRefusesRawCutAndFallsBackToFullStream() = runBlocking {
         val origin = FakePikPakCloud.payload(4 * 1024 * 1024)
         // 长度虽为 188 整数倍，但不含任何合法 PAT/PMT 与视频参数集：严禁在估算偏移半路裸切导致硬解崩溃回退软解

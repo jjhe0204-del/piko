@@ -38,6 +38,20 @@ class IosAvPlayerMediaBridgeTest {
     }
 
     @Test
+    fun clipFeedPlaysOnlyAvPlayerFriendlyOriginals() {
+        assertTrue(avPlayerPlaysOriginal("movie.mp4"))
+        assertTrue(avPlayerPlaysOriginal("Holiday CLIP.MOV"))
+        assertTrue(avPlayerPlaysOriginal("episode.m4v"))
+        // 文件名里的 # 与 ? 不是 URL 片段或查询
+        assertTrue(avPlayerPlaysOriginal("part #2 (what?).mp4"))
+        assertFalse(avPlayerPlaysOriginal("movie.mkv"))
+        assertFalse(avPlayerPlaysOriginal("movie.avi"))
+        assertFalse(avPlayerPlaysOriginal("movie.mp4.part"))
+        assertFalse(avPlayerPlaysOriginal("no-extension"))
+        assertFalse(avPlayerPlaysOriginal(""))
+    }
+
+    @Test
     fun parseLoopbackAndRewriteHeadersPreserveRangeAndReplaceMime() {
         val target = parseLoopbackUrl("http://127.0.0.1:54321/tok/media.ts")
         assertNotNull(target)
