@@ -479,6 +479,16 @@ internal fun isMpegTsUrl(url: String): Boolean {
     return ext == "ts" || ext == "m2ts" || ext == "mts"
 }
 
+/**
+ * 信息流随机片段要不要放这个原画（传给 PikoMediaRepository 的 clipPrefersOriginal）。PikPak 转码档是 TS 里的 HEVC，
+ * AVPlayer 走 HLS 播它只有声音、画面全黑；MP4/MOV 原画 AVPlayer 能直接播，就放原画。其他容器（MKV、AVI 等）
+ * AVPlayer 本来就打不开，仍切转码档。按文件名判断，不看 URL：文件名里可能有 `#`、`?`。
+ */
+fun avPlayerPlaysOriginal(fileName: String): Boolean =
+    fileName.substringAfterLast('.', "").lowercase() in AV_PLAYER_ORIGINAL_EXTENSIONS
+
+private val AV_PLAYER_ORIGINAL_EXTENSIONS = setOf("mp4", "m4v", "mov")
+
 internal fun mimeTypeForMediaUrl(url: String): String = when (extensionOfMediaUrl(url)) {
     "ts", "m2ts", "mts" -> IosAvPlayerMediaBridge.VIDEO_MP2T_MIME
     "m3u8" -> IosAvPlayerMediaBridge.HLS_MIME_TYPE

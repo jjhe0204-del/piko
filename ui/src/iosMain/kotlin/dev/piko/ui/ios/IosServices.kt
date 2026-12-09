@@ -12,6 +12,7 @@ import dev.piko.shared.download.PikoDownloadCoordinator
 import dev.piko.shared.download.createIosDownloadStorage
 import dev.piko.shared.media.IosClipCache
 import dev.piko.shared.media.PikoMediaRepository
+import dev.piko.shared.media.avPlayerPlaysOriginal
 import dev.piko.shared.network.createIosAuxiliaryHttpClient
 import dev.piko.shared.preferences.createIosPreferences
 import dev.piko.shared.scrape.MetaTubeService
@@ -49,6 +50,7 @@ fun createIosServices(
         clientManager,
         preferences,
         clipCache = clipCache,
+        clipPrefersOriginal = ::avPlayerPlaysOriginal,
     )
     val cacheStore: PikoCacheStore = FilePikoCacheStore(SandboxPaths.resolveDirectory(directories.caches, "cache"))
     val storyboardCache = dev.piko.shared.media.storyboard.FileStoryboardCache(

@@ -109,6 +109,39 @@ class PikPakPlaybackProxySmokeTest {
     }
 
     @Test
+    fun clipPrefersOriginalSkipsTranscodeSliceOnlyForMatchingNames() = runBlocking {
+        // 与上一个用例同样有可切的 720P 转码档：没被 clipPrefersOriginal 选中的照旧切转码，选中的改放原画
+        val origin = FakePikPakCloud.payload(4 * 1024 * 1024)
+        val transcode = FakePikPakCloud.payload(188 * 20_000)
+        val realSample = generateSequence(java.io.File(System.getProperty("user.dir")).canonicalFile) { it.parentFile }
+            .map { it.resolve("testdata/media/transcode-hevc-aac.ts") }
+            .first { it.isFile }
+            .readBytes()
+        val sampleOffset = (transcode.size.toDouble() / 600_000.0 * 120_000L).toLong() / 188L * 188L
+        val sampleHeadBytes = minOf(realSample.size / 188 * 188, 188 * 120)
+        realSample.copyInto(transcode, destinationOffset = 0, startIndex = 0, endIndex = sampleHeadBytes)
+        realSample.copyInto(transcode, destinationOffset = sampleOffset.toInt(), startIndex = 0, endIndex = sampleHeadBytes)
+        val prefersMp4 = { name: String -> name.endsWith(".mp4") }
+
+        val mkvCloud = FakePikPakCloud(origin = origin, transcode = transcode, transcodeName = "720P", fileName = "movie.mkv")
+        PikoMediaRepository(mkvCloud.provider, clipPrefersOriginal = prefersMp4)
+            .prepareClip("f1", startMs = 120_000L, videoDurationMs = 600_000L, role = io.github.nihildigit.pikpak.StreamRole.FOREGROUND)
+            .getOrThrow()
+            .use { clip -> assertTrue(clip.sliced) }
+
+        val mp4Cloud = FakePikPakCloud(origin = origin, transcode = transcode, transcodeName = "720P", fileName = "movie.mp4")
+        PikoMediaRepository(mp4Cloud.provider, clipPrefersOriginal = prefersMp4)
+            .prepareClip("f1", startMs = 120_000L, videoDurationMs = 600_000L, role = io.github.nihildigit.pikpak.StreamRole.FOREGROUND)
+            .getOrThrow()
+            .use { clip ->
+                assertEquals(false, clip.sliced)
+                assertEquals(120_000L, clip.startOnPlayer)
+                val head = withTimeout(30_000) { request(assertNotNull(clip.url), range = "bytes=0-65535") }
+                assertContentEquals(origin.copyOfRange(0, 65_536), head.body)
+            }
+    }
+
+    @Test
     fun parameterlessTsStreamRefusesRawCutAndFallsBackToFullStream() = runBlocking {
         val origin = FakePikPakCloud.payload(4 * 1024 * 1024)
         // 长度虽为 188 整数倍，但不含任何合法 PAT/PMT 与视频参数集：严禁在估算偏移半路裸切导致硬解崩溃回退软解

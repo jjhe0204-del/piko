@@ -141,6 +141,11 @@ class PikoMediaRepository(
     private val preferences: PikoUserPreferences? = null,
     /** 随机片段切片的磁盘缓存，见 [ClipCache]。没有就每次都从网上取。 */
     clipCache: ClipCache? = null,
+    /**
+     * 随机片段对这个原画文件名改放原画、不切转码档。iOS 传入：PikPak 转码档是 TS 里的 HEVC，AVPlayer 只解得出声音、
+     * 画面全黑，而 MP4/MOV 原画它能直接播。为 null 时照旧有转码就切转码。
+     */
+    clipPrefersOriginal: ((fileName: String) -> Boolean)? = null,
 ) : MediaService {
     private val client: PikPakClient get() = clientManager.currentClient.value ?: error("Not logged in")
 
@@ -224,6 +229,7 @@ class PikoMediaRepository(
         detailResolver = detailResolver,
         qualityProber = qualityProber,
         sessionPreparer = sessionPreparer,
+        prefersOriginalClip = clipPrefersOriginal,
     )
 
     init {

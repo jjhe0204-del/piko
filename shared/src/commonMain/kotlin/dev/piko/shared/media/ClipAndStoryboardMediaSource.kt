@@ -383,6 +383,8 @@ internal class ClipAndStoryboardMediaSource(
     private val detailResolver: MediaDetailResolver,
     private val qualityProber: TranscodeQualityProber,
     private val sessionPreparer: PlaybackSessionPreparer,
+    /** 见 [PikoMediaRepository] 的 clipPrefersOriginal：返回 true 的原画不切转码档、也不用缓存里的转码切片。 */
+    private val prefersOriginalClip: ((fileName: String) -> Boolean)? = null,
 ) {
     suspend fun prepareClip(
         fileId: String,
@@ -452,13 +454,14 @@ internal class ClipAndStoryboardMediaSource(
                 }
                 val key = clipKey(client.account, fileId, startMs)
                 val leased = LeasedFile.isLeased(fileId)
-                clipCache?.record(key)?.let { record ->
+                // 缓存里的都是转码切片，改放原画的文件不用它
+                clipCache?.record(key)?.takeUnless { prefersOriginalClip?.invoke(it.name) == true }?.let { record ->
                     cachedClip(client, record, videoDurationMs, leased, onByteSource)?.let { return@runSuspendCatching it }
                 }
                 val detail = detailResolver.takeFreshDetail(client, fileId)
                     ?: detailResolver.detailOf(client, fileId).also { detailResolver.rememberFreshDetail(client, fileId, it) }
                 val transcode = detail.resolveVariant(VariantPreference.Resolution(CLIP_RESOLUTION))
-                if (!transcode.isOrigin && videoDurationMs > 0) {
+                if (!transcode.isOrigin && videoDurationMs > 0 && prefersOriginalClip?.invoke(detail.name) != true) {
                     openClipSlice(client, detail, transcode, key, startMs, videoDurationMs, leased, onByteSource)
                         ?.let { return@runSuspendCatching it }
                 }
