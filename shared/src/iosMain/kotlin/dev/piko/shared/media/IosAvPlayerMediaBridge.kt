@@ -1,6 +1,7 @@
 package dev.piko.shared.media
 
 import dev.piko.shared.log.PikoLog
+import dev.piko.shared.media.ts.TsFmp4Remuxer
 import io.ktor.network.selector.SelectorManager
 import io.ktor.network.sockets.ServerSocket
 import io.ktor.network.sockets.Socket
@@ -29,6 +30,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.io.files.Path
 import kotlinx.io.files.SystemFileSystem
 import kotlinx.io.readByteArray
@@ -47,6 +49,9 @@ import kotlin.uuid.Uuid
  *    `segment.ts` 透传回上游回环代理同时改写 `Content-Type: video/mp2t`；
  * 3. 对其他回环代理媒体（`.mp4`/`.mov`/`.m4v`/`.m4a`/`.mp3` 等），原样转发 `GET`/`HEAD` 与 `Range`
  *    并注入精确 MIME 类型；客户端断开时立即关闭上游连接，确保 `PikoMediaProxy` 及时撤销 `ReadTicket`。
+ * 4. TS 里的视频是 HEVC 时（PikPak 转码档都是），AVPlayer 只解得出声音、画面全黑：Apple 的 HLS 只认装在 fMP4 里的 HEVC。
+ *    回环代理与本机 `.ts` 在返回播放列表前先读开头探一次，是 HEVC 就改给 fMP4 播放列表（`init.mp4` + `segment.m4s`），
+ *    分片边读 TS 边由 [TsFmp4Remuxer] 转封装（不转码）后以 chunked 流出。不是 HEVC 或探测失败时照旧给 TS。
  */
 class IosAvPlayerMediaBridge(
     private val dispatcher: CoroutineDispatcher = Dispatchers.IO,
@@ -60,6 +65,12 @@ class IosAvPlayerMediaBridge(
 
     private val entriesLock = Mutex()
     private val entries = HashMap<String, BridgeEntry>()
+
+    /** 各令牌的 TS 探测结果，与 [entries] 同锁、随令牌注销。 */
+    private val probes = HashMap<String, TsProbe>()
+
+    /** [init] 为 null：视频不是 HEVC，照旧给 TS；否则是 fMP4 初始化段，[hasAudio] 是它里面有没有音轨。 */
+    private class TsProbe(val init: ByteArray?, val hasAudio: Boolean)
 
     private sealed interface BridgeEntry {
         data class HlsLoopbackTs(
@@ -144,7 +155,10 @@ class IosAvPlayerMediaBridge(
     private fun unregister(token: String, entry: BridgeEntry) {
         scope.launch {
             entriesLock.withLock {
-                if (entries[token] === entry) entries.remove(token)
+                if (entries[token] === entry) {
+                    entries.remove(token)
+                    probes.remove(token)
+                }
             }
         }
     }
@@ -228,16 +242,8 @@ class IosAvPlayerMediaBridge(
             return
         }
         when (entry) {
-            is BridgeEntry.HlsLoopbackTs -> {
-                if (subPath == "playlist.m3u8") {
-                    val segmentUrl = "http://$LOOPBACK:$listenPort/$token/segment.ts"
-                    val body = buildVodPlaylist(segmentUrl, entry.durationSeconds).encodeToByteArray()
-                    output.writePlaylistResponse(body, isHead)
-                } else if (subPath == "segment.ts") {
-                    proxyUpstream(manager, entry.upstream, request, VIDEO_MP2T_MIME, output)
-                } else {
-                    output.writeSimpleResponse(404, "Not Found")
-                }
+            is BridgeEntry.HlsLoopbackTs -> respondHlsTs(token, entry, entry.durationSeconds, subPath, request, listenPort, manager, output) {
+                proxyUpstream(manager, entry.upstream, request, VIDEO_MP2T_MIME, output)
             }
 
             is BridgeEntry.HlsDirectTs -> {
@@ -249,22 +255,212 @@ class IosAvPlayerMediaBridge(
                 }
             }
 
-            is BridgeEntry.HlsLocalTs -> {
-                if (subPath == "playlist.m3u8") {
-                    val segmentUrl = "http://$LOOPBACK:$listenPort/$token/segment.ts"
-                    val body = buildVodPlaylist(segmentUrl, entry.durationSeconds).encodeToByteArray()
-                    output.writePlaylistResponse(body, isHead)
-                } else if (subPath == "segment.ts") {
-                    serveLocalFile(entry.filePath, request, VIDEO_MP2T_MIME, output)
-                } else {
-                    output.writeSimpleResponse(404, "Not Found")
-                }
+            is BridgeEntry.HlsLocalTs -> respondHlsTs(token, entry, entry.durationSeconds, subPath, request, listenPort, manager, output) {
+                serveLocalFile(entry.filePath, request, VIDEO_MP2T_MIME, output)
             }
 
             is BridgeEntry.MimeProxy -> {
                 proxyUpstream(manager, entry.upstream, request, entry.contentType, output)
             }
         }
+    }
+
+    /** 回环代理与本机 TS 共用：播放列表按探测结果给 TS 或 fMP4，[serveTsSegment] 原样交 TS 分片。 */
+    private suspend fun respondHlsTs(
+        token: String,
+        entry: BridgeEntry,
+        durationSeconds: Long,
+        subPath: String,
+        request: BridgeHttpRequest,
+        listenPort: Int,
+        manager: SelectorManager,
+        output: ByteWriteChannel,
+        serveTsSegment: suspend () -> Unit,
+    ) {
+        val isHead = request.method == "HEAD"
+        val base = "http://$LOOPBACK:$listenPort/$token"
+        when (subPath) {
+            "playlist.m3u8" -> {
+                val init = probeFor(token, entry, manager)?.init
+                val playlist = if (init != null) {
+                    buildFmp4VodPlaylist("$base/init.mp4", "$base/segment.m4s", durationSeconds)
+                } else {
+                    buildVodPlaylist("$base/segment.ts", durationSeconds)
+                }
+                output.writePlaylistResponse(playlist.encodeToByteArray(), isHead)
+            }
+
+            "segment.ts" -> serveTsSegment()
+
+            "init.mp4" -> {
+                val init = probeFor(token, entry, manager)?.init
+                if (init == null) output.writeSimpleResponse(404, "Not Found") else output.writeBytesResponse(init, VIDEO_MP4_MIME, isHead)
+            }
+
+            "segment.m4s" -> {
+                val probe = probeFor(token, entry, manager)?.takeIf { it.init != null }
+                if (probe == null) output.writeSimpleResponse(404, "Not Found") else serveFmp4Segment(manager, entry, probe, isHead, output)
+            }
+
+            else -> output.writeSimpleResponse(404, "Not Found")
+        }
+    }
+
+    /** 每个令牌只探一次；探测失败（读不到、超时）不记下，下次请求再探。 */
+    private suspend fun probeFor(token: String, entry: BridgeEntry, manager: SelectorManager): TsProbe? {
+        entriesLock.withLock { probes[token] }?.let { return it }
+        val probe = probeTs(manager, entry) ?: return null
+        entriesLock.withLock { if (entries[token] === entry) probes[token] = probe }
+        if (probe.init != null) PikoLog.i(TAG, "HEVC in MPEG-TS: serving fMP4 HLS (audio=${probe.hasAudio}) for $token")
+        return probe
+    }
+
+    /** 从头读到节目表说明不是 HEVC，或读到能写出初始化段为止（一般在第一个关键帧，几百 KB 内）。 */
+    private suspend fun probeTs(manager: SelectorManager, entry: BridgeEntry): TsProbe? {
+        val remuxer = TsFmp4Remuxer()
+        var total = 0L
+        val opened = try {
+            withTimeoutOrNull(PROBE_TIMEOUT_MS) {
+                readTsFromStart(manager, entry) { bytes, count ->
+                    remuxer.feed(bytes, 0, count)
+                    total += count
+                    remuxer.isHevc != false && remuxer.initSegment == null && total < PROBE_LIMIT_BYTES
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            PikoLog.w(TAG, "iOS media bridge TS probe failed", e)
+            false
+        }
+        if (opened != true) {
+            PikoLog.w(TAG, "iOS media bridge could not probe TS stream (${if (opened == null) "timeout" else "unreadable"}); serving it as TS")
+            return null
+        }
+        // 整个文件比探测上限还小时，最后一个 PES 要到流尾才拼完
+        if (remuxer.isHevc == true && remuxer.initSegment == null && total < PROBE_LIMIT_BYTES) remuxer.finish()
+        val init = remuxer.initSegment?.takeIf { remuxer.isHevc == true }
+        return TsProbe(init, init != null && remuxer.hasAudio)
+    }
+
+    /**
+     * fMP4 媒体段：从头读 TS，转出来的分片立即以 chunked 写给 AVPlayer，不等整段转完。
+     * 长度事先不知道，所以不支持 Range，总是 200 从头给。音轨有无沿用探测时的结论，与初始化段一致。
+     */
+    private suspend fun serveFmp4Segment(
+        manager: SelectorManager,
+        entry: BridgeEntry,
+        probe: TsProbe,
+        isHead: Boolean,
+        clientOut: ByteWriteChannel,
+    ) {
+        val head = buildString {
+            append("HTTP/1.1 200 OK\r\n")
+            append("Content-Type: ").append(VIDEO_MP4_MIME).append("\r\n")
+            append("Cache-Control: no-store\r\n")
+            append("Transfer-Encoding: chunked\r\n")
+            append("Connection: close\r\n\r\n")
+        }.encodeToByteArray()
+        if (isHead) {
+            clientOut.writeFully(head)
+            clientOut.flushAndClose()
+            return
+        }
+        val remuxer = TsFmp4Remuxer(audio = probe.hasAudio)
+        var started = false
+        val opened = readTsFromStart(manager, entry) { bytes, count ->
+            if (!started) {
+                clientOut.writeFully(head)
+                started = true
+            }
+            remuxer.feed(bytes, 0, count).forEach { clientOut.writeChunk(it) }
+            clientOut.flush()
+            true
+        }
+        if (!started) {
+            if (!opened) {
+                clientOut.writeSimpleResponse(502, "Bad Gateway")
+                return
+            }
+            clientOut.writeFully(head)
+        }
+        remuxer.finish().forEach { clientOut.writeChunk(it) }
+        clientOut.writeFully(LAST_CHUNK)
+        clientOut.flushAndClose()
+    }
+
+    /**
+     * 从头顺序读 [entry] 的 TS 字节交给 [onBytes]，它返回 false 就停。回环代理发不带 Range 的 GET，本机文件直接读。
+     * 打不开（连不上、上游非 2xx、文件不存在）返回 false；读完或被叫停返回 true。
+     */
+    private suspend fun readTsFromStart(
+        manager: SelectorManager,
+        entry: BridgeEntry,
+        onBytes: suspend (ByteArray, Int) -> Boolean,
+    ): Boolean = when (entry) {
+        is BridgeEntry.HlsLoopbackTs -> readLoopbackFromStart(manager, entry.upstream, onBytes)
+        is BridgeEntry.HlsLocalTs -> readLocalFileFromStart(entry.filePath, onBytes)
+        else -> false
+    }
+
+    private suspend fun readLoopbackFromStart(
+        manager: SelectorManager,
+        upstream: LoopbackTarget,
+        onBytes: suspend (ByteArray, Int) -> Boolean,
+    ): Boolean {
+        val socket = try {
+            aSocket(manager).tcp().connect(LOOPBACK, upstream.port)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            PikoLog.w(TAG, "iOS media bridge failed to connect upstream loopback port ${upstream.port}", e)
+            return false
+        }
+        try {
+            val upIn = socket.openReadChannel()
+            val upOut = socket.openWriteChannel(autoFlush = false)
+            val reqHead = buildString {
+                append("GET ").append(upstream.path).append(" HTTP/1.1\r\n")
+                append("Host: ").append(LOOPBACK).append(':').append(upstream.port).append("\r\n")
+                append("Connection: close\r\n\r\n")
+            }
+            upOut.writeFully(reqHead.encodeToByteArray())
+            upOut.flush()
+            val status = upIn.readLineStrict(MAX_LINE_BYTES)?.split(' ')?.getOrNull(1)?.toIntOrNull()
+            if (status == null || status !in 200..299) return false
+            var headerLines = 0
+            while (true) {
+                val line = upIn.readLineStrict(MAX_LINE_BYTES) ?: return false
+                if (line.isEmpty()) break
+                if (++headerLines > MAX_HEADER_LINES) return false
+            }
+            val buffer = ByteArray(STREAM_BUFFER_BYTES)
+            var read = upIn.readAvailable(buffer, 0, buffer.size)
+            while (read > 0 && onBytes(buffer, read)) {
+                read = upIn.readAvailable(buffer, 0, buffer.size)
+            }
+            return true
+        } finally {
+            runCatching { socket.close() }
+        }
+    }
+
+    private suspend fun readLocalFileFromStart(
+        filePath: String,
+        onBytes: suspend (ByteArray, Int) -> Boolean,
+    ): Boolean {
+        val path = Path(filePath)
+        if (SystemFileSystem.metadataOrNull(path)?.isRegularFile != true) return false
+        SystemFileSystem.source(path).use { raw ->
+            val chunk = kotlinx.io.Buffer()
+            var n = raw.readAtMostTo(chunk, STREAM_BUFFER_BYTES.toLong())
+            while (n > 0L) {
+                val count = n.toInt()
+                if (!onBytes(chunk.readByteArray(count), count)) break
+                n = raw.readAtMostTo(chunk, STREAM_BUFFER_BYTES.toLong())
+            }
+        }
+        return true
     }
 
     private suspend fun proxyUpstream(
@@ -415,6 +611,10 @@ class IosAvPlayerMediaBridge(
         private const val STREAM_BUFFER_BYTES = 32 * 1024
         private const val MAX_LINE_BYTES = 8 * 1024L
         private const val MAX_HEADER_LINES = 100
+        private const val PROBE_TIMEOUT_MS = 20_000L
+        private const val PROBE_LIMIT_BYTES = 16L * 1024 * 1024
+        private val LAST_CHUNK = "0\r\n\r\n".encodeToByteArray()
+        const val VIDEO_MP4_MIME = "video/mp4"
         const val HLS_MIME_TYPE = "application/vnd.apple.mpegurl"
         const val VIDEO_MP2T_MIME = "video/mp2t"
         const val DEFAULT_MIME_TYPE = "application/octet-stream"
@@ -520,6 +720,23 @@ internal fun buildVodPlaylist(segmentUrl: String, durationSeconds: Long): String
     }
 }
 
+/** HEVC 用的 fMP4 播放列表：`EXT-X-MAP` 需要版本 6 以上，fMP4 分片按规范标版本 7。 */
+internal fun buildFmp4VodPlaylist(initUrl: String, segmentUrl: String, durationSeconds: Long): String {
+    val target = durationSeconds.coerceAtLeast(1L)
+    return buildString {
+        append("#EXTM3U\n")
+        append("#EXT-X-VERSION:7\n")
+        append("#EXT-X-TARGETDURATION:").append(target).append('\n')
+        append("#EXT-X-MEDIA-SEQUENCE:0\n")
+        append("#EXT-X-PLAYLIST-TYPE:VOD\n")
+        append("#EXT-X-INDEPENDENT-SEGMENTS\n")
+        append("#EXT-X-MAP:URI=\"").append(initUrl).append("\"\n")
+        append("#EXTINF:").append(target).append(".0,\n")
+        append(segmentUrl).append('\n')
+        append("#EXT-X-ENDLIST\n")
+    }
+}
+
 internal fun rewriteResponseHeaders(
     headers: List<Pair<String, String>>,
     contentType: String,
@@ -596,6 +813,29 @@ private suspend fun ByteWriteChannel.writeSimpleResponse(
     writeFully(head.encodeToByteArray())
     flushAndClose()
 }
+
+private suspend fun ByteWriteChannel.writeBytesResponse(body: ByteArray, contentType: String, isHead: Boolean) {
+    val head = buildString {
+        append("HTTP/1.1 200 OK\r\n")
+        append("Content-Type: ").append(contentType).append("\r\n")
+        append("Cache-Control: no-store\r\n")
+        append("Content-Length: ").append(body.size).append("\r\n")
+        append("Connection: close\r\n\r\n")
+    }
+    writeFully(head.encodeToByteArray())
+    if (!isHead && body.isNotEmpty()) writeFully(body)
+    flushAndClose()
+}
+
+/** chunked 编码的一块；空数组不写（零长度块表示结束）。 */
+private suspend fun ByteWriteChannel.writeChunk(data: ByteArray) {
+    if (data.isEmpty()) return
+    writeFully((data.size.toString(16) + "\r\n").encodeToByteArray())
+    writeFully(data)
+    writeFully(CHUNK_END)
+}
+
+private val CHUNK_END = "\r\n".encodeToByteArray()
 
 private suspend fun ByteWriteChannel.writePlaylistResponse(body: ByteArray, isHead: Boolean) {
     val head = buildString {
