@@ -226,14 +226,18 @@ class IosAvPlayerMediaBridgeTest {
     }
 
     /**
-     * 端到端：AVPlayer 经桥播 HEVC 的 TS，要有画面。修好之前这里只出声音：presentationSize 一直是 0，也取不到画面。
+     * 端到端：AVPlayer 经桥播 HEVC 的 TS，要有画面、播放位置要往前走。修好之前这里只出声音：
+     * 直接把 TS 当 HLS 给 AVPlayer，它一直到不了 readyToPlay，presentationSize 是 0，也取不到画面。
+     *
+     * 用无音轨的样本：模拟器的测试进程放不了音频，带音轨的内容（包括 ffmpeg 做的 fMP4、本地 MP4 文件）
+     * 在这里一律报 CoreMediaErrorDomain -12746，与流本身无关。音轨能否被解析由上面的 AVFoundation 解码测试覆盖。
      */
     @Test
     fun avPlayerShowsVideoForHevcTsThroughBridge() = runBlocking {
         val proxy = PikoMediaProxy(Dispatchers.IO)
         val bridge = IosAvPlayerMediaBridge(Dispatchers.IO)
         try {
-            val stream = proxy.register(MemoryByteSource(TINY_HEVC_AAC_TS), fileName = "clip.ts")
+            val stream = proxy.register(MemoryByteSource(TINY_HEVC_VIDEO_TS), fileName = "clip.ts")
             val wrapped = bridge.wrap(stream.url, durationSeconds = 2L)
             try {
                 val url = assertNotNull(NSURL.URLWithString(wrapped.playbackUrl))
@@ -245,30 +249,32 @@ class IosAvPlayerMediaBridgeTest {
                 player.replaceCurrentItemWithPlayerItem(item)
                 player.play()
                 var width = 0.0
-                var gotFrame = false
+                var frames = 0
+                var position = 0.0
                 val deadline = TimeSource.Monotonic.markNow() + 45.seconds
                 while (deadline.hasNotPassedNow()) {
                     NSRunLoop.currentRunLoop.runUntilDate(NSDate.dateWithTimeIntervalSinceNow(0.05))
                     if (item.status == AVPlayerItemStatusFailed) break
                     width = item.presentationSize.useContents { this.width }
-                    if (!gotFrame) {
-                        val time = item.currentTime()
-                        if (output.hasNewPixelBufferForItemTime(time)) {
-                            output.copyPixelBufferForItemTime(time, itemTimeForDisplay = null)?.let {
-                                gotFrame = true
-                                CFRelease(it)
-                            }
+                    position = maxOf(position, CMTimeGetSeconds(item.currentTime()))
+                    val time = item.currentTime()
+                    if (output.hasNewPixelBufferForItemTime(time)) {
+                        output.copyPixelBufferForItemTime(time, itemTimeForDisplay = null)?.let {
+                            frames++
+                            CFRelease(it)
                         }
                     }
-                    if (width > 0.0 && gotFrame) break
+                    if (width > 0.0 && frames >= 5 && position > 1.0) break
                 }
                 player.pause()
                 player.replaceCurrentItemWithPlayerItem(null)
                 val failure = item.error?.let { "${it.domain} (${it.code}): ${it.localizedDescription}" }
-                println("AVPlayer HEVC-over-bridge: status=${item.status} width=$width frame=$gotFrame error=$failure")
+                println("AVPlayer HEVC-over-bridge: status=${item.status} width=$width frames=$frames position=$position error=$failure")
                 assertTrue(item.status != AVPlayerItemStatusFailed, "AVPlayerItem failed: $failure")
+                assertEquals(AVPlayerItemStatusReadyToPlay, item.status, "AVPlayerItem never became ready")
                 assertEquals(128.0, width, "presentationSize.width")
-                assertTrue(gotFrame, "no decoded video frame from AVPlayerItemVideoOutput")
+                assertTrue(frames >= 5, "only $frames decoded frames from AVPlayerItemVideoOutput")
+                assertTrue(position > 1.0, "playback stuck at ${position}s")
             } finally {
                 wrapped.close()
                 stream.close()

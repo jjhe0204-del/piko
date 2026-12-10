@@ -17,6 +17,9 @@ class TsFmp4RemuxerTest {
     /** 48 kHz 单声道、时间戳从 10 秒起的另一段，iOS 测试内嵌的也是它。 */
     private val tiny: ByteArray by lazy { testdata("tiny-hevc-aac.ts") }
 
+    /** tiny-hevc-aac.ts 去掉音轨（ffmpeg -map 0:v -c copy -f mpegts）。 */
+    private val videoOnly: ByteArray by lazy { testdata("tiny-hevc-video.ts") }
+
     private fun testdata(name: String): ByteArray =
         generateSequence(File(System.getProperty("user.dir")).canonicalFile) { it.parentFile }
             .map { it.resolve("testdata/media/$name") }
@@ -128,6 +131,22 @@ class TsFmp4RemuxerTest {
         val traks = parseBoxes(assertNotNull(withoutAudio.initSegment))[1].children.filter { it.type == "trak" }
         assertEquals(1, traks.size)
         assertTrue(parseFragments(media.flatten(), sample).audio.isEmpty())
+    }
+
+    @Test
+    fun videoOnlyStreamGetsAVideoOnlyInit() = runBlocking {
+        // 没告诉它有没有音轨（audio = null）：短片到结尾都没等到音频，就只描述视频轨
+        val result = remux(videoOnly, chunk = 4096)
+        assertFalse(result.remuxer.hasAudio)
+        val traks = parseBoxes(result.init)[1].children.filter { it.type == "trak" }
+        assertEquals(1, traks.size)
+        val parsed = parseFragments(result.media, videoOnly)
+        assertTrue(parsed.audio.isEmpty())
+        val video = demux(videoOnly).filter { it.video }.dropWhile { !it.keyframe }
+        assertEquals(video.size, parsed.video.size, "video sample count")
+        video.zip(parsed.video).forEachIndexed { index, (want, got) ->
+            assertContentEquals(stripParameterSets(want.data), got.data, "video sample $index")
+        }
     }
 
     @Test
