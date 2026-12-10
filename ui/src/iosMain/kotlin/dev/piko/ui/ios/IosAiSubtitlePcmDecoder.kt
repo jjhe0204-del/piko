@@ -2,10 +2,12 @@
 
 package dev.piko.ui.ios
 
+import dev.piko.shared.log.PikoLog
 import dev.piko.shared.media.RandomAccessMediaSource
 import dev.piko.shared.media.player.AiSubtitlePcmDecoder
 import dev.piko.shared.media.player.AiSubtitlePcmFrame
 import dev.piko.shared.media.player.AiSubtitlePcmReader
+import dev.piko.shared.media.readFully
 import kotlinx.cinterop.addressOf
 import kotlinx.cinterop.usePinned
 import kotlinx.coroutines.Dispatchers
@@ -28,16 +30,29 @@ class IosRandomAccessByteSource internal constructor(
 ) {
     val size: Long get() = source.size
 
+    /**
+     * 读满 [maxBytes]（文件尾除外）。Swift 侧的 AudioFile 读回调与 TS 拆包都把短读当成文件尾：
+     * 以前直接转一次 [RandomAccessMediaSource.readAt]，网络只先给了几 KB 就被当成读完，AI 字幕在 iOS 上一直打不开音轨。
+     * 读失败返回 null（当作读不到），不让 Kotlin 异常穿到 Swift 里把应用带崩。
+     */
     fun readAt(position: Long, maxBytes: Int): NSData? {
         if (maxBytes <= 0 || position < 0L || position >= source.size) return null
-        val buf = ByteArray(maxBytes)
-        val n = runBlocking { source.readAt(position, buf, 0, maxBytes) }
+        val want = minOf(maxBytes.toLong(), source.size - position).toInt()
+        val buf = ByteArray(want)
+        val n = try {
+            runBlocking { source.readFully(position, buf, 0, want) }
+        } catch (e: Throwable) {
+            PikoLog.w(AI_SUBTITLE_SOURCE_TAG, "AI subtitle audio read failed at $position (+$want): ${e::class.simpleName}: ${e.message}")
+            -1
+        }
         if (n <= 0) return null
         return buf.usePinned { pinned ->
             NSData.create(bytes = pinned.addressOf(0), length = n.toULong())
         }
     }
 }
+
+private const val AI_SUBTITLE_SOURCE_TAG = "AiSubtitle"
 
 /**
  * Swift 侧原生 PCM 帧返回值：携带帧起始时间戳（毫秒）与 16 kHz 单声道 `pcm_s16le` 字节。

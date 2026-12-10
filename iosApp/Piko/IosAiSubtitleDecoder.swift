@@ -9,12 +9,12 @@ import PikoKit
 ///   交由 `AudioFileOpenWithCallbacks(kAudioFileAAC_ADTSType)` + `ExtAudioFile` 解码重采样。
 final class IosNativeAiSubtitleDecoder: NSObject, IosNativePcmDecoderDelegate {
     func open(source: IosRandomAccessByteSource, audioStreamIndex: Int32) -> IosNativePcmReader? {
-        if let direct = ExtAudioPcmReader(source: source, fileTypeHint: 0) {
-            return direct
-        }
-        // 探测是否为 MPEG-TS（188 字节对齐同步字节 0x47）
+        // 先认服务端转码的 MPEG-TS（188 字节对齐同步字节 0x47）：AudioFile 不认 TS，拿它去试只会白白多读网络数据
         if isMpegTsSource(source), let tsReader = MpegTsAdtsPcmReader(source: source) {
             return tsReader
+        }
+        if let direct = ExtAudioPcmReader(source: source, fileTypeHint: 0) {
+            return direct
         }
         return nil
     }

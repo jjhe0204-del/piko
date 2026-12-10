@@ -26,6 +26,25 @@ interface RandomAccessMediaSource : AutoCloseable {
 }
 
 /**
+ * 读满 [length] 字节，或读到文件尾为止；返回读到的字节数，一个字节也没读到（文件尾）时返回 -1。
+ *
+ * [RandomAccessMediaSource.readAt] 按约定只读“至多”这么多：网络边下边给，常常只先给几 KB。
+ * 把短读当成文件尾的调用方（如 iOS AudioToolbox 的读回调、TS 拆包）必须经这里读。
+ */
+suspend fun RandomAccessMediaSource.readFully(position: Long, buffer: ByteArray, offset: Int, length: Int): Int {
+    require(offset >= 0 && length >= 0 && offset <= buffer.size - length) {
+        "Out of bounds: offset=$offset, length=$length, bufferSize=${buffer.size}"
+    }
+    var filled = 0
+    while (filled < length) {
+        val n = readAt(position + filled, buffer, offset + filled, length - filled)
+        if (n <= 0) break
+        filled += n
+    }
+    return if (filled == 0 && length > 0) -1 else filled
+}
+
+/**
  * 在一张有界 [ReadTicket] 上实现按偏移读：位置连续时直接顺延复用，位置跳变时以 [ReadEndReason.Repositioned] 结束旧票据并换新票据。
  * 随机读取声明 [BufferBudget.NONE]（零跨块投机预读）；当前票据活跃块可与共享下载缓存共用。
  */
