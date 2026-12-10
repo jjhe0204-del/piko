@@ -105,12 +105,19 @@ class TsFmp4RemuxerTest {
     @Test
     fun streamJoinedMidwayStartsAtTheNextKeyframe() {
         val offset = sample.size / 3 / 188 * 188
-        val result = remux(sample.copyOfRange(offset, sample.size), chunk = 4096)
+        val joined = sample.copyOfRange(offset, sample.size)
+        val result = remux(joined, chunk = 4096)
+        File("build/remux").apply { mkdirs() }.resolve("joined-midway.ts").writeBytes(joined)
+        File("build/remux/joined-midway.mp4").writeBytes(result.init + result.media)
         assertNotNull(result.init)
         val parsed = parseFragments(result.media, sample)
         assertTrue(parsed.video.isNotEmpty())
         assertTrue(parsed.video.first().key)
         assertEquals(0L, parsed.video.first().dts)
+        // 从 CRA 开始：引用开始点之前画面的 RASL 帧被丢掉，留下的帧都不早于这个关键帧显示
+        assertEquals(21, firstSliceType(parsed.video.first().data), "this cut starts at a CRA")
+        assertTrue(parsed.video.none { firstSliceType(it.data) in 8..9 && it.pts < parsed.video.first().pts }, "RASL frames left in")
+        assertTrue(parsed.video.all { it.pts >= parsed.video.first().pts })
     }
 
     @Test
@@ -205,6 +212,18 @@ class TsFmp4RemuxerTest {
             }
         }
         return out.toByteArray()
+    }
+
+    /** 长度前缀样本里第一个 slice NAL 的类型。 */
+    private fun firstSliceType(sample: ByteArray): Int {
+        var at = 0
+        while (at + 5 <= sample.size) {
+            val length = u32(sample, at).toInt()
+            val type = (sample[at + 4].toInt() ushr 1) and 0x3F
+            if (type < 32) return type
+            at += 4 + length
+        }
+        return -1
     }
 
     private fun assertClose(expected: Long, actual: Long, message: String, toleranceUs: Long = 20) {

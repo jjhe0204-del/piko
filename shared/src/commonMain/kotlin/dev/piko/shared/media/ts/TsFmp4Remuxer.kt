@@ -51,6 +51,12 @@ class TsFmp4Remuxer(private val audio: Boolean? = null) {
     private var origin: Long? = null
     private var firstKeyPts = 0L
 
+    /**
+     * 从 CRA（或带前导图像的 BLA）开始时，紧随其后的 RASL 帧引用的是开始点之前的画面，永远解不出来，
+     * 解码器本来也不输出它们。直接丢掉，免得 AVPlayer 在开头遇到坏帧。遇到第一个非前导帧后就不再丢。
+     */
+    private var droppingRasl = false
+
     private val pendingAudio = ArrayList<AudioFrame>()
     private val videoQueue = ArrayList<VideoSample>()
     private val audioQueue = ArrayList<AudioFrame>()
@@ -117,14 +123,19 @@ class TsFmp4Remuxer(private val audio: Boolean? = null) {
         val pts = unwrap(pes.ptsTicks)
         val nals = nalUnits(pes.payload)
         val key = nals.any { it.type in HEVC_IRAP }
+        val pictureType = nals.firstOrNull { it.type < HEVC_VPS }?.type ?: return
         if (videoConfig == null) {
             if (!key) return
             val config = HevcDecoderConfig.from(pes.payload, nals) ?: return
             videoConfig = config
             origin = dts
             firstKeyPts = pts
+            droppingRasl = pictureType in HEVC_IRAP_WITH_RASL
             pendingAudio.filter { it.pts >= pts }.forEach(audioQueue::add)
             pendingAudio.clear()
+        } else if (droppingRasl) {
+            if (pictureType in HEVC_RASL) return
+            if (pictureType !in HEVC_RADL) droppingRasl = false
         }
         if (audioConfig == null && audioPid >= 0 && audioEnabled) videoPesWithoutAudioConfig++
         val data = lengthPrefixed(pes.payload, nals)
@@ -822,6 +833,11 @@ class TsFmp4Remuxer(private val audio: Boolean? = null) {
         const val HEVC_PPS = 34
         const val HEVC_AUD = 35
         val HEVC_IRAP = 16..21
+        val HEVC_RADL = 6..7
+        val HEVC_RASL = 8..9
+
+        /** BLA_W_LP、CRA 之后可能跟着 RASL；IDR、BLA_W_RADL、BLA_N_LP 不会。 */
+        val HEVC_IRAP_WITH_RASL = setOf(16, 21)
         const val WRAP = 1L shl 33
         const val FRAGMENT_TICKS = 90_000L
         const val DEFAULT_VIDEO_DURATION = 3003
