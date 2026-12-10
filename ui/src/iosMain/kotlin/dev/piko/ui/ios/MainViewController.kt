@@ -12,6 +12,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.piko.shared.i18n.PikoLocale
 import dev.piko.shared.log.LogLevel
 import dev.piko.shared.log.PikoLog
+import dev.piko.shared.media.proxy.LoopbackListeners
 import dev.piko.shared.memory.MemoryTrim
 import dev.piko.shared.network.createIosAuxiliaryHttpClient
 import dev.piko.shared.storage.SandboxPaths
@@ -123,6 +124,8 @@ private fun IosRoot(
             platform.refreshSystemMotion()
             services.memoryGovernor.onVisibilityChanged(true)
             services.onAppForegrounded()
+            // 挂起期间系统可能收走了回环代理与 AVPlayer 桥的监听 socket：立刻自检，失效的在原端口重新监听
+            IosProcess.appScope.launch { LoopbackListeners.onAppForegrounded() }
         }
         val backgroundObserver = center.addObserverForName(
             name = UIApplicationDidEnterBackgroundNotification,
@@ -130,6 +133,7 @@ private fun IosRoot(
             queue = NSOperationQueue.mainQueue,
         ) { _ ->
             services.memoryGovernor.onVisibilityChanged(false)
+            LoopbackListeners.onAppBackgrounded()
             IosProcess.appScope.launch {
                 services.mediaRepository.flushPlayHistory(2_000L)
             }

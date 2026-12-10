@@ -1,12 +1,12 @@
 package dev.piko.shared.media
 
 import dev.piko.shared.log.PikoLog
+import dev.piko.shared.media.proxy.LoopbackListener
+import dev.piko.shared.media.proxy.LoopbackListeners
 import dev.piko.shared.media.ts.TsFmp4Remuxer
 import io.ktor.network.selector.SelectorManager
-import io.ktor.network.sockets.ServerSocket
 import io.ktor.network.sockets.Socket
 import io.ktor.network.sockets.aSocket
-import io.ktor.network.sockets.isClosed
 import io.ktor.network.sockets.openReadChannel
 import io.ktor.network.sockets.openWriteChannel
 import io.ktor.network.sockets.port
@@ -22,14 +22,12 @@ import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.io.files.Path
 import kotlinx.io.files.SystemFileSystem
@@ -57,11 +55,13 @@ class IosAvPlayerMediaBridge(
     private val dispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) : AutoCloseable {
     private val scope = CoroutineScope(SupervisorJob() + dispatcher + CoroutineName("IosAvPlayerMediaBridge"))
-    private val startLock = Mutex()
-    private var selector: SelectorManager? = null
-
-    @Volatile
-    private var server: ServerSocket? = null
+    /** 监听与自愈（iOS 挂起后系统可能收走监听 socket，回到前台在原端口重新监听）见 [LoopbackListener]。 */
+    internal val listener = LoopbackListener(
+        name = "iOS AVPlayer media bridge",
+        tag = TAG,
+        dispatcher = dispatcher,
+        scope = scope,
+    ) { socket, port, manager -> serveConnection(socket, port, manager) }
 
     private val entriesLock = Mutex()
     private val entries = HashMap<String, BridgeEntry>()
@@ -104,7 +104,7 @@ class IosAvPlayerMediaBridge(
         val loopback = parseLoopbackUrl(url)
         val isTs = forceHlsTs || isMpegTsUrl(url)
         if (isTs) {
-            val port = ensureStarted()
+            val port = listener.port()
             val token = newToken()
             val entry = if (loopback != null) {
                 BridgeEntry.HlsLoopbackTs(upstream = loopback, durationSeconds = safeDuration)
@@ -121,7 +121,7 @@ class IosAvPlayerMediaBridge(
         if (loopback != null) {
             val mime = mimeTypeForMediaUrl(url)
             if (mime != DEFAULT_MIME_TYPE) {
-                val port = ensureStarted()
+                val port = listener.port()
                 val token = newToken()
                 val ext = extensionOfMediaUrl(url) ?: "mp4"
                 val entry = BridgeEntry.MimeProxy(upstream = loopback, contentType = mime)
@@ -141,7 +141,7 @@ class IosAvPlayerMediaBridge(
         durationSeconds: Long = DEFAULT_CLIP_DURATION_SECONDS,
     ): WrappedAvPlayerUrl? {
         if (!isMpegTsUrl(filePath)) return null
-        val port = ensureStarted()
+        val port = listener.port()
         val token = newToken()
         val entry = BridgeEntry.HlsLocalTs(filePath = filePath, durationSeconds = durationSeconds.coerceAtLeast(1L))
         entriesLock.withLock { entries[token] = entry }
@@ -163,35 +163,8 @@ class IosAvPlayerMediaBridge(
         }
     }
 
-    private suspend fun ensureStarted(): Int = startLock.withLock {
-        server?.takeUnless { it.isClosed }?.let { return@withLock it.port }
-        val manager = selector ?: SelectorManager(dispatcher).also { selector = it }
-        val bound = aSocket(manager).tcp().bind(LOOPBACK, 0)
-        server = bound
-        PikoLog.i(TAG, "iOS AVPlayer media bridge listening on $LOOPBACK:${bound.port}")
-        scope.launch { acceptLoop(bound, manager) }
-        bound.port
-    }
-
-    private suspend fun acceptLoop(bound: ServerSocket, manager: SelectorManager) {
-        while (true) {
-            val socket = try {
-                bound.accept()
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                if (!bound.isClosed) {
-                    PikoLog.w(TAG, "iOS media bridge accept failed on port ${bound.port}", e)
-                }
-                runCatching { bound.close() }
-                withContext(NonCancellable) {
-                    startLock.withLock { if (server === bound) server = null }
-                }
-                return
-            }
-            scope.launch { serveConnection(socket, bound.port, manager) }
-        }
-    }
+    /** 确认监听还在应答，失效就在原端口重新监听。应用回到前台时经 [LoopbackListeners] 调到这里。 */
+    suspend fun ensureListening() = listener.ensureHealthy()
 
     private suspend fun serveConnection(socket: Socket, listenPort: Int, manager: SelectorManager) {
         try {
@@ -598,10 +571,7 @@ class IosAvPlayerMediaBridge(
 
     override fun close() {
         scope.cancel()
-        runCatching { server?.close() }
-        server = null
-        runCatching { selector?.close() }
-        selector = null
+        listener.close()
     }
 
     companion object {

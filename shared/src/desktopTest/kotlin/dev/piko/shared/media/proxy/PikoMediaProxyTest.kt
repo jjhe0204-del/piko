@@ -22,6 +22,8 @@ import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
@@ -284,6 +286,76 @@ class PikoMediaProxyTest {
         stream.close()
         assertEquals(404, request(stream.url).status)
         assertTrue(source.closed)
+    }
+
+    // ---- iOS 挂起后监听 socket 被系统收走（日志里整片的 NSURLErrorDomain -1004）----
+
+    @Test
+    fun lostListenerComesBackOnTheSamePortSoOldAddressesKeepWorking() = runBlocking {
+        val source = FakeSource(size = 100_000)
+        val url = proxy.register(source, "movie.mp4").url
+        val port = assertNotNull(proxy.listener.activePort)
+        assertEquals(206, request(url, range = "bytes=0-99").status)
+
+        proxy.listener.dropListenerForTest()
+        withTimeout(5_000) { while (proxy.listener.activePort != null) delay(10) }
+        assertFailsWith<java.io.IOException> { request(url, range = "bytes=0-99") }
+
+        proxy.ensureListening()
+        assertEquals(port, proxy.listener.activePort)
+        assertEquals(2, proxy.listener.bindCount)
+        val again = request(url, range = "bytes=100-199")
+        assertEquals(206, again.status)
+        assertContentEquals(source.expected(100, 200), again.body)
+    }
+
+    @Test
+    fun listenerThatStopsAnsweringIsReplacedOnFirstUseAfterTheAppWasBackgrounded() = runBlocking {
+        val source = FakeSource(size = 100_000)
+        val url = proxy.register(source, "movie.mp4").url
+        val port = assertNotNull(proxy.listener.activePort)
+        // 设备上 accept 不报错、socket 也不显示关闭，只有连接被拒：用自检结果模拟
+        var probes = 0
+        proxy.listener.aliveCheck = { _, _ ->
+            probes++
+            false
+        }
+        LoopbackListeners.onAppBackgrounded()
+        val second = proxy.register(FakeSource(size = 1_000), "clip.ts")
+        assertEquals(1, probes)
+        assertEquals(2, proxy.listener.bindCount)
+        assertEquals(port, proxy.listener.activePort)
+        assertTrue(second.url.contains(":$port/"))
+        assertContentEquals(source.expected(0, 100), request(url, range = "bytes=0-99").body)
+
+        // 只在进过后台后查一次，平时取端口不额外连自己
+        proxy.register(FakeSource(size = 1_000), "clip2.ts")
+        assertEquals(1, probes)
+    }
+
+    @Test
+    fun healthyListenerIsKeptWhenTheAppComesBack() = runBlocking {
+        val source = FakeSource(size = 100_000)
+        val url = proxy.register(source, "movie.mp4").url
+        val port = proxy.listener.activePort
+        LoopbackListeners.onAppBackgrounded()
+        LoopbackListeners.onAppForegrounded()
+        assertEquals(1, proxy.listener.bindCount)
+        assertEquals(port, proxy.listener.activePort)
+        assertContentEquals(source.expected(10, 20), request(url, range = "bytes=10-19").body)
+    }
+
+    @Test
+    fun unusedProxyDoesNotStartListeningWhenTheAppComesBack() = runBlocking {
+        val idle = PikoMediaProxy()
+        try {
+            idle.ensureListening()
+            LoopbackListeners.onAppForegrounded()
+            assertNull(idle.listener.activePort)
+            assertEquals(0, idle.listener.bindCount)
+        } finally {
+            idle.close()
+        }
     }
 
     private class RecordedTicket(

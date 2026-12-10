@@ -2,6 +2,7 @@
 
 package dev.piko.shared.media
 
+import dev.piko.shared.media.proxy.LoopbackListeners
 import dev.piko.shared.media.proxy.PikoMediaProxy
 import dev.piko.shared.media.proxy.ProxyByteSource
 import dev.piko.shared.media.proxy.ProxyReader
@@ -300,6 +301,74 @@ class IosAvPlayerMediaBridgeTest {
                 assertEquals(200, resp.status)
                 assertEquals("video/mp4", resp.headers["content-type"])
                 assertContentEquals(payload, resp.body)
+            } finally {
+                wrapped.close()
+                stream.close()
+            }
+        } finally {
+            bridge.close()
+            proxy.close()
+        }
+    }
+
+    /**
+     * 应用挂起后系统收走了代理与桥的监听 socket（设备日志里整片 NSURLErrorDomain -1004，直到杀掉应用）。
+     * 回到前台后两者都要在原端口重新监听，播放器手里的旧地址照样能播。
+     */
+    @Test
+    fun bridgeAndProxyListenAgainOnTheirOldPortsWhenTheAppComesBack() = runBlocking {
+        val payload = "ftypisom0123456789".encodeToByteArray()
+        val proxy = PikoMediaProxy(Dispatchers.IO)
+        val bridge = IosAvPlayerMediaBridge(Dispatchers.IO)
+        try {
+            val stream = proxy.register(MemoryByteSource(payload), fileName = "movie.mp4")
+            val wrapped = bridge.wrap(stream.url)
+            try {
+                assertEquals(200, httpGet(wrapped.playbackUrl).status)
+                val bridgePort = assertNotNull(bridge.listener.activePort)
+                val proxyPort = assertNotNull(proxy.listener.activePort)
+
+                LoopbackListeners.onAppBackgrounded()
+                bridge.listener.dropListenerForTest()
+                proxy.listener.dropListenerForTest()
+                val deadline = TimeSource.Monotonic.markNow() + 5.seconds
+                while ((bridge.listener.activePort != null || proxy.listener.activePort != null) && deadline.hasNotPassedNow()) {
+                    kotlinx.coroutines.delay(10)
+                }
+                assertTrue(runCatching { httpGet(wrapped.playbackUrl) }.isFailure, "dropped listener still answered")
+
+                LoopbackListeners.onAppForegrounded()
+                assertEquals(bridgePort, bridge.listener.activePort)
+                assertEquals(proxyPort, proxy.listener.activePort)
+                val resp = httpGet(wrapped.playbackUrl)
+                assertEquals(200, resp.status)
+                assertContentEquals(payload, resp.body)
+            } finally {
+                wrapped.close()
+                stream.close()
+            }
+        } finally {
+            bridge.close()
+            proxy.close()
+        }
+    }
+
+    /** 设备上更常见的是 accept 不报错、只是连接被拒：用自检结果模拟，回前台后同样在原端口重新监听。 */
+    @Test
+    fun bridgeThatStopsAnsweringIsReplacedWhenTheAppComesBack() = runBlocking {
+        val payload = "ftypisom0123456789".encodeToByteArray()
+        val proxy = PikoMediaProxy(Dispatchers.IO)
+        val bridge = IosAvPlayerMediaBridge(Dispatchers.IO)
+        try {
+            val stream = proxy.register(MemoryByteSource(payload), fileName = "movie.mp4")
+            val wrapped = bridge.wrap(stream.url)
+            try {
+                val port = assertNotNull(bridge.listener.activePort)
+                bridge.listener.aliveCheck = { _, _ -> false }
+                bridge.ensureListening()
+                assertEquals(2, bridge.listener.bindCount)
+                assertEquals(port, bridge.listener.activePort)
+                assertContentEquals(payload, httpGet(wrapped.playbackUrl).body)
             } finally {
                 wrapped.close()
                 stream.close()

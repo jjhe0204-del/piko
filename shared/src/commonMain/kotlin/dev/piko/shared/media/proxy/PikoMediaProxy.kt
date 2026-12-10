@@ -4,12 +4,8 @@ import dev.piko.shared.log.PikoLog
 import io.github.nihildigit.pikpak.StreamRole
 import io.github.nihildigit.pikpak.TransferDemand
 import io.ktor.network.selector.SelectorManager
-import io.ktor.network.sockets.ServerSocket
 import io.ktor.network.sockets.Socket
-import io.ktor.network.sockets.aSocket
-import io.ktor.network.sockets.isClosed
 import io.ktor.network.sockets.openReadChannel
-import io.ktor.network.sockets.port
 import io.ktor.utils.io.ByteReadChannel
 import io.ktor.utils.io.discard
 import io.ktor.utils.io.readLineStrict
@@ -19,14 +15,12 @@ import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withContext
 import kotlin.concurrent.Volatile
 import kotlin.coroutines.CoroutineContext
 import kotlin.uuid.ExperimentalUuidApi
@@ -50,11 +44,13 @@ class PikoMediaProxy(
     /** 底层缓存 worker 挂在代理的作用域下，代理关闭时一并结束。 */
     internal val readerContext: CoroutineContext get() = scope.coroutineContext
 
-    private val startLock = Mutex()
-    private var selector: SelectorManager? = null
-
-    @Volatile
-    private var server: ServerSocket? = null
+    /** 监听与自愈（iOS 挂起后系统可能收走监听 socket）见 [LoopbackListener]。 */
+    internal val listener = LoopbackListener(
+        name = "Loopback proxy",
+        tag = TAG,
+        dispatcher = dispatcher,
+        scope = scope,
+    ) { socket, _, manager -> serveConnection(socket, manager) }
 
     private val sessionsLock = Mutex()
     private val sessions = HashMap<String, ProxySession>()
@@ -70,7 +66,7 @@ class PikoMediaProxy(
         fileName: String?,
         demand: TransferDemand? = null,
     ): ProxyStream {
-        val port = ensureStarted()
+        val port = listener.port()
         val token = newToken()
         val pathName = pathNameOf(fileName)
         val session = ProxySession(source, demand = demand, label = "${token.take(8)}/$pathName")
@@ -92,7 +88,7 @@ class PikoMediaProxy(
         resolver: DocumentProxyResolver,
         onActivity: (() -> Unit)? = null,
     ): DocumentProxyHandle {
-        val port = ensureStarted()
+        val port = listener.port()
         val token = newDocumentToken()
         val safeEntryName = sanitizeDocumentEntryName(entryFileName)
         val session = DocumentProxySession(
@@ -115,39 +111,8 @@ class PikoMediaProxy(
         )
     }
 
-    private suspend fun ensureStarted(): Int = startLock.withLock {
-        server?.takeUnless { it.isClosed }?.let { return@withLock it.port }
-        val manager = selector ?: SelectorManager(dispatcher).also { selector = it }
-        // 端口传 0 由系统挑一个空闲端口；只绑回环，局域网里的其他设备连不上
-        val bound = aSocket(manager).tcp().bind(LOOPBACK, 0)
-        server = bound
-        PikoLog.i(TAG, "Loopback proxy listening on $LOOPBACK:${bound.port}")
-        scope.launch { acceptLoop(bound, manager) }
-        bound.port
-    }
-
-    private suspend fun acceptLoop(bound: ServerSocket, manager: SelectorManager) {
-        while (true) {
-            val socket = try {
-                bound.accept()
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                if (!bound.isClosed) {
-                    PikoLog.w(TAG, "Loopback proxy accept failed on port ${bound.port}, closing listener for rebind", e)
-                }
-                // 关闭失败或已失效的监听 socket 并清空 server 引用，避免后续 ensureStarted() 返回无人 accept 的僵尸端口
-                runCatching { bound.close() }
-                withContext(NonCancellable) {
-                    startLock.withLock {
-                        if (server === bound) server = null
-                    }
-                }
-                return
-            }
-            scope.launch { serveConnection(socket, manager) }
-        }
-    }
+    /** 确认监听还在应答，失效就在原端口重新监听。平台在应用回到前台时经 [LoopbackListeners] 调到这里。 */
+    suspend fun ensureListening() = listener.ensureHealthy()
 
     private suspend fun serveConnection(socket: Socket, manager: SelectorManager) {
         try {
@@ -387,15 +352,13 @@ class PikoMediaProxy(
 
     /** 关闭监听与全部会话。进程内常驻时不需要调用，主要给测试用。 */
     override fun close() {
-        val activePort = runCatching { server?.takeUnless { it.isClosed }?.port }.getOrNull()
+        val activePort = listener.activePort
         val activeSessions = runCatching { sessions.size + docSessions.size }.getOrDefault(0)
         if (activePort != null || activeSessions > 0) {
             PikoLog.i(TAG, "Closing loopback proxy: port=${activePort ?: "none"}, sessions=$activeSessions")
         }
         scope.cancel()
-        runCatching { server?.close() }
-        server = null
-        runCatching { selector?.close() }
+        listener.close()
         // 作用域已取消，拿不到锁也不再有并发写入，直接遍历快照
         runCatching { sessions.values.toList() }.getOrNull()?.forEach { it.close() }
         runCatching { docSessions.values.toList() }.getOrNull()?.forEach { it.close() }
