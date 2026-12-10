@@ -13,6 +13,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -28,8 +29,8 @@ import kotlin.concurrent.Volatile
  * 直到用户杀掉应用重开。为此：
  * - [markPossiblySuspended]（应用进后台时）之后第一次取端口，先自连一次检查；
  * - [ensureHealthy]（回到前台时）立刻检查；
- * - 检查不通过、或 accept 已经失败，就连选择器一起换掉，**在原端口**重新监听，已经交给播放器的地址照样能用；
- *   原端口被占时才退回系统分配的新端口。
+ * - 检查不通过就连选择器一起换掉；accept 已经失败就只换监听 socket。两种情况都**在原端口**重新监听，
+ *   已经交给播放器的地址照样能用；原端口一直被占时才退回系统分配的新端口。
  */
 internal class LoopbackListener(
     private val name: String,
@@ -74,15 +75,12 @@ internal class LoopbackListener(
             PikoLog.w(tag, "$name stopped answering on port ${current.port} (app was suspended?), listening again")
             server = null
             runCatching { current.close() }
+            // 挂起后旧选择器也可能不再派发事件：一起换掉。关掉它时，上面排队待关的监听描述符也会被关掉，原端口随之空出。
+            // 只在自检失败时换：accept 偶发失败（如描述符耗尽）时旧选择器上还有正在播放的连接，不能误伤。
+            selector = null
+            runCatching { manager.close() }
         }
         checkPending = false
-        if (lastPort > 0) {
-            // 旧监听已失效：选择器一起换掉，iOS 回收资源后旧的也可能不再派发事件
-            selector?.let { old ->
-                selector = null
-                runCatching { old.close() }
-            }
-        }
         start()
     }
 
@@ -127,13 +125,20 @@ internal class LoopbackListener(
 
     private suspend fun bindPreferring(manager: SelectorManager, preferred: Int): ServerSocket {
         if (preferred > 0) {
-            try {
-                return aSocket(manager).tcp().bind(LOOPBACK, preferred) { reuseAddress = true }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                PikoLog.w(tag, "$name could not listen on port $preferred again; taking a new port, players holding old addresses must reopen", e)
+            // iOS（Kotlin/Native 的 ktor）关监听 socket 是异步的：描述符由旧选择器的线程稍后才真正关掉，
+            // 这之前原端口仍被占着。所以等一小会儿再试，不马上退回新端口（那样播放器手里的旧地址就全失效了）。
+            var lastError: Exception? = null
+            repeat(REBIND_ATTEMPTS) { attempt ->
+                if (attempt > 0) delay(REBIND_RETRY_DELAY_MS)
+                try {
+                    return aSocket(manager).tcp().bind(LOOPBACK, preferred) { reuseAddress = true }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    lastError = e
+                }
             }
+            PikoLog.w(tag, "$name could not listen on port $preferred again; taking a new port, players holding old addresses must reopen", lastError)
         }
         // 端口传 0 由系统挑一个空闲端口；只绑回环，局域网里的其他设备连不上
         return aSocket(manager).tcp().bind(LOOPBACK, 0)
@@ -214,3 +219,7 @@ internal suspend fun acceptsLoopbackConnection(manager: SelectorManager, port: I
 
 private const val LOOPBACK = "127.0.0.1"
 private const val LOOPBACK_PROBE_TIMEOUT_MS = 1_500L
+
+/** 原端口最多等约 2 秒（旧描述符关掉之前绑不上）。 */
+private const val REBIND_ATTEMPTS = 20
+private const val REBIND_RETRY_DELAY_MS = 100L
